@@ -1,11 +1,49 @@
+# Signs and publishes the build that the code repo left here as a draft release.
+# The key lives in the environment `release`, which opens only after the owner taps Approve.
 name: release
+run-name: Release ${{ inputs.tag }}
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to publish, like v2.0.5
+        required: true
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: release
 jobs:
-  check:
+  publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    environment: release
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      APK: GLITCH-arm64-v8a.apk
     steps:
-      - run: ls "$ANDROID_HOME/build-tools" | tail -1
+      - name: Sign
+        env:
+          KEY_B64: ${{ secrets.GLITCH_KEYSTORE_B64 }}
+          KEY_PW: ${{ secrets.GLITCH_STORE_PASSWORD }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad tag"; exit 1; }
+          gh release download "$TAG" -p unsigned.apk
+          key="$RUNNER_TEMP/key.jks"
+          trap 'rm -f "$key"' EXIT
+          printf %s "$KEY_B64" | base64 -d > "$key"
+          signer="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          "$signer" sign --ks "$key" --ks-key-alias glitch-v2 --ks-pass env:KEY_PW --v4-signing-enabled false --out "$APK" unsigned.apk
+          "$signer" verify "$APK"
+      - name: Publish
+        run: |
+          gh release view "$TAG" --json body -q .body > notes.md
+          jq -n --arg tag "$TAG" --rawfile body notes.md --arg apk "$APK" --argjson size "$(stat -c %s "$APK")" \
+            --arg base "https://github.com/$GH_REPO/releases" '{
+              tag_name: $tag, name: "GLITCH \($tag[1:])", body: $body, html_url: "\($base)/tag/\($tag)",
+              assets: [{name: $apk, size: $size, browser_download_url: "\($base)/download/\($tag)/\($apk)"}]
+            }' > update.json
+          gh release upload "$TAG" "$APK" update.json --clobber
+          gh release delete-asset "$TAG" unsigned.apk --yes
+          gh release edit "$TAG" --draft=false --latest
